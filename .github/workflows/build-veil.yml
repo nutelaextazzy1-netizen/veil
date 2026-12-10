@@ -1,0 +1,114 @@
+name: Build Veil IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Название под иконкой"
+        default: "Veil"
+        required: true
+      strip_extensions:
+        description: "Убрать расширения (нужно для бесплатного Apple ID)"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf "$HOME/Library/Android" /usr/local/share/dotnet /usr/local/lib/node_modules || true
+          df -h /
+
+      - name: Select Xcode
+        run: |
+          XCODE_VERSION=$(python3 -c "import json;print(json.load(open('versions.json'))['xcode'])")
+          echo "Нужен Xcode: $XCODE_VERSION"
+          ls -d /Applications/Xcode*.app
+          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          else
+            echo "::warning::Xcode $XCODE_VERSION нет на раннере, собираю на версии по умолчанию"
+            echo "OVERRIDE_XCODE=--overrideXcodeVersion" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+
+      - name: Set api_id
+        env:
+          API_ID: ${{ secrets.TG_API_ID }}
+          API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
+            echo "::error::Добавь секреты TG_API_ID и TG_API_HASH в настройках репозитория"
+            exit 1
+          fi
+          python3 - <<'EOF'
+          import json, os
+          p = "build-system/appstore-configuration.json"
+          c = json.load(open(p))
+          c["api_id"] = os.environ["API_ID"]
+          c["api_hash"] = os.environ["API_HASH"]
+          json.dump(c, open(p, "w"), indent=2)
+          print("config keys:", list(c.keys()))
+          EOF
+
+      - name: Build
+        run: |
+          set -x
+          if [ -f build-system/Make/ImportCertificates.py ]; then
+            python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          fi
+          python3 -u build-system/Make/Make.py $OVERRIDE_XCODE \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            build \
+            --configurationPath=build-system/appstore-configuration.json \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber=$((100000 + ${{ github.run_number }}))
+
+      - name: Rename and package
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          STRIP: ${{ inputs.strip_extensions }}
+        run: |
+          IPA=$(find -L bazel-out -path "*/bin/Telegram/Telegram.ipa" 2>/dev/null | head -n 1)
+          if [ -z "$IPA" ]; then
+            echo "::error::Telegram.ipa не найден после сборки"
+            exit 1
+          fi
+          IPA_ABS="$(cd "$(dirname "$IPA")" && pwd)/$(basename "$IPA")"
+          rm -rf work out && mkdir work out
+          cd work
+          unzip -q "$IPA_ABS"
+          APP=$(ls -d Payload/*.app | head -n 1)
+
+          plutil -replace CFBundleDisplayName -string "$APP_NAME" "$APP/Info.plist"
+          plutil -replace CFBundleName -string "$APP_NAME" "$APP/Info.plist"
+          find "$APP" -name InfoPlist.strings | while read -r f; do
+            plutil -convert xml1 "$f" 2>/dev/null && \
+            plutil -replace CFBundleDisplayName -string "$APP_NAME" "$f" 2>/dev/null || true
+          done
+
+          if [ "$STRIP" = "true" ]; then
+            rm -rf "$APP/PlugIns" "$APP/Watch" "$APP/Extensions"
+          fi
+
+          zip -qry "../out/${APP_NAME}.ipa" Payload
+          ls -lh ../out
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.app_name }}-ipa
+          path: out/*.ipa
+          retention-days: 3
