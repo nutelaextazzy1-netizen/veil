@@ -61,7 +61,26 @@ jobs:
           json.dump(c, open(p, "w"), indent=2)
           print("config keys:", list(c.keys()))
           EOF
+          
+      - name: Refresh expired fake provisioning profiles
+        run: |
+          python3 - <<'EOF'
+          import re, glob
+          files = glob.glob("build-system/fake-codesigning/**/*.mobileprovision", recursive=True)
+          print("profiles found:", len(files))
+          pat = re.compile(rb"(<key>ExpirationDate</key>\s*<date>)(\d{4})(-)")
+          for f in files:
+              data = open(f, "rb").read()
+              new, n = pat.subn(lambda m: m.group(1) + b"2036" + m.group(3), data)
+              open(f, "wb").write(new)
+              print(f, "patched" if n else "NO ExpirationDate FOUND")
+          EOF
 
+      - name: Use newest available Xcode
+        run: |
+          NEWEST=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -n 1)
+          sudo xcode-select -s "$NEWEST"
+          xcodebuild -version
       - name: Build
         run: |
           set -x
