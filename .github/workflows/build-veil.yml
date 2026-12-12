@@ -75,7 +75,33 @@ jobs:
               open(f, "wb").write(new)
               print(f, "patched" if n else "NO ExpirationDate FOUND")
           EOF
-
+      - name: Re-sign fake provisioning profiles with fresh expiry
+        run: |
+          git checkout -- build-system/fake-codesigning
+          python3 - <<'EOF'
+          import glob, re, subprocess
+          O = "/usr/bin/openssl"
+          subprocess.run([O, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                          "-keyout", "/tmp/k.pem", "-out", "/tmp/c.pem",
+                          "-subj", "/CN=VeilSigner", "-days", "3650"],
+                         check=True, capture_output=True)
+          pat = re.compile(rb"(<key>ExpirationDate</key>\s*<date>)(\d{4})(-)")
+          files = glob.glob("build-system/fake-codesigning/**/*.mobileprovision", recursive=True)
+          print("profiles found:", len(files))
+          for f in files:
+              plist = subprocess.run([O, "smime", "-inform", "der", "-verify", "-noverify", "-in", f],
+                                     check=True, capture_output=True).stdout
+              new, n = pat.subn(lambda m: m.group(1) + b"2036" + m.group(3), plist)
+              out = subprocess.run([O, "smime", "-sign", "-signer", "/tmp/c.pem", "-inkey", "/tmp/k.pem",
+                                    "-binary", "-nodetach", "-outform", "der"],
+                                   input=new, check=True, capture_output=True).stdout
+              open(f, "wb").write(out)
+              print(f, "re-signed" if n else "NO ExpirationDate FOUND")
+          EOF
+          for f in build-system/fake-codesigning/profiles/*.mobileprovision; do
+            /usr/bin/openssl smime -inform der -verify -noverify -in "$f" > /dev/null && echo "OK $f"
+          done
+          
       - name: Use newest available Xcode
         run: |
           NEWEST=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -n 1)
